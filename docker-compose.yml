@@ -1,0 +1,63 @@
+version: "3.9"
+
+# ============================================================
+# MUSE-Autoskill: local development / integration test stack
+#
+# Usage:
+#   # Build images
+#   docker compose build
+#
+#   # Run a one-shot task
+#   docker compose run --rm agent "What is the capital of France?"
+#
+#   # Run with an existing session
+#   docker compose run --rm agent "Continue analysis" --resume <session-id>
+#
+#   # Pre-build the sandbox image (faster skill evaluation)
+#   docker compose build sandbox
+# ============================================================
+
+services:
+
+  # ----------------------------------------------------------
+  # agent: the MUSE-Autoskill agent service
+  # ----------------------------------------------------------
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: muse-autoskill:latest
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o}
+      - AUTOSKILL_HOME=/data/.autoskill
+      - SANDBOX_IMAGE=muse-autoskill-sandbox:latest
+      # Compression thresholds (tune for your model's context window)
+      - COMPRESS_TOKEN_THRESHOLD=${COMPRESS_TOKEN_THRESHOLD:-180000}
+      - NODE_COMPRESS_TOKEN_THRESHOLD=${NODE_COMPRESS_TOKEN_THRESHOLD:-15000}
+      - MAX_AGENT_TURNS=${MAX_AGENT_TURNS:-100}
+    volumes:
+      # Skill bank, memory, sessions — persisted across runs
+      - autoskill-data:/data/.autoskill
+      # Docker socket so the agent can launch sandbox containers
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      sandbox:
+        condition: service_completed_successfully
+
+  # ----------------------------------------------------------
+  # sandbox: builds the skill evaluation image
+  # This service exits immediately after building — it exists
+  # only to ensure the sandbox image is available before the
+  # agent tries to use it.
+  # ----------------------------------------------------------
+  sandbox:
+    build:
+      context: .
+      dockerfile: docker/sandbox.Dockerfile
+    image: muse-autoskill-sandbox:latest
+    command: echo "Sandbox image ready"
+
+volumes:
+  autoskill-data:
+    driver: local

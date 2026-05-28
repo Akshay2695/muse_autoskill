@@ -1,0 +1,27 @@
+# Development artefacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Git
+.git/
+.gitignore
+
+# Runtime data — never bake live data into the image
+.autoskill/
+*.env
+.env*
+
+# Docs (not needed in the image)
+docs/
+
+# Compose file (not needed inside the image itself)
+docker-compose.yml
