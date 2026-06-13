@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
 import pytest
 from pathlib import Path
 
@@ -298,3 +299,120 @@ def test_bootstrap_is_idempotent(tmp_path: Path):
     bootstrap_builtin_skills(bank)  # second call should be a no-op
 
     assert len([n for n in bank.names() if "skill-create" == n]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Atomic registration (C3 regression tests)
+# ---------------------------------------------------------------------------
+
+def test_register_leaves_no_tmp_dir_on_success(tmp_path: Path):
+    """Temp staging dir must be removed after a successful registration."""
+    bank = SkillBank(bank_dir=tmp_path / "bank")
+    skill_dir = make_skill(tmp_path / "staging", "clean-skill")
+    bank.register_from_dir(skill_dir)
+
+    tmp_dir = tmp_path / "bank" / ".clean-skill.tmp"
+    assert not tmp_dir.exists(), "Temp staging dir was not cleaned up after registration."
+
+
+def test_register_cleans_up_tmp_dir_on_copy_failure(tmp_path: Path):
+    """If copytree fails mid-way, the temp dir must be removed."""
+    bank = SkillBank(bank_dir=tmp_path / "bank")
+    skill_dir = make_skill(tmp_path / "staging", "fail-skill")
+    from skills.skill_schema import load_skill_package
+    pkg = load_skill_package(skill_dir)
+
+    with patch("skills.skill_bank.shutil.copytree", side_effect=OSError("simulated disk full")):
+        with pytest.raises(OSError, match="simulated disk full"):
+            bank.register(pkg)
+
+    tmp_dir = tmp_path / "bank" / ".fail-skill.tmp"
+    assert not tmp_dir.exists(), "Temp staging dir was not cleaned up after a failed copy."
+
+
+def test_partial_write_dir_not_loaded_on_bank_restart(tmp_path: Path):
+    """An orphaned .{name}.tmp dir (crashed registration) must not be loaded."""
+    bank_dir = tmp_path / "bank"
+    bank_dir.mkdir()
+
+    # Manually place a leftover staging dir that looks like a failed registration
+    leftover = bank_dir / ".orphan-skill.tmp"
+    leftover.mkdir()
+    (leftover / "SKILL.md").write_text(
+        "---\nname: orphan-skill\ndescription: Should not load.\n---\n# Orphan\n",
+        encoding="utf-8",
+    )
+
+    bank = SkillBank(bank_dir=bank_dir)
+    assert "orphan-skill" not in bank, (
+        "Orphaned staging dir was incorrectly loaded as a registered skill."
+    )
+
+
+# ---------------------------------------------------------------------------
+# H5 regression: catalog_markdown() must escape pipe characters
+# ---------------------------------------------------------------------------
+
+def test_catalog_markdown_escapes_pipe_in_description(tmp_path: Path):
+    """A description containing | must be escaped to \\| in the output."""
+    bank = SkillBank(bank_dir=tmp_path / "bank")
+    fm = SkillFrontmatter(
+        name="pipe-skill",
+        description="Returns foo | bar depending on the input.",
+    )
+    skill_dir = tmp_path / "staging" / "pipe-skill"
+    scaffold_skill_package(skill_dir, fm, "# body\n\n## Workflow\n1. Step.")
+    bank.register_from_dir(skill_dir)
+
+    md = bank.catalog_markdown()
+    lines = [l for l in md.splitlines() if "pipe-skill" in l]
+    assert len(lines) == 1
+
+    row = lines[0]
+    # The raw | in the description must appear as \| (escaped), not as a bare |
+    assert r"\|" in row, f"Expected escaped pipe in row: {row!r}"
+    # The description content (minus the pipe) must still be present
+    assert "Returns foo" in row
+    assert "bar depending on the input." in row
+
+
+def test_catalog_markdown_escapes_pipe_in_skill_name(tmp_path: Path):
+    """A skill name containing | (edge case) must also be escaped to \\|."""
+    bank = SkillBank(bank_dir=tmp_path / "bank")
+
+    fm = SkillFrontmatter(name="normal-skill", description="Normal description.")
+    skill_dir = tmp_path / "staging" / "normal-skill"
+    scaffold_skill_package(skill_dir, fm, "# body\n\n## Workflow\n1. Step.")
+    bank.register_from_dir(skill_dir)
+
+    # Monkey-patch the frontmatter name to contain a pipe for this test
+    pkg = bank.get("normal-skill")
+    original_name = pkg.name
+    pkg.frontmatter.name = "skill|with|pipes"
+
+    md = bank.catalog_markdown()
+    # Restore
+    pkg.frontmatter.name = original_name
+
+    # The pipe in the name must be escaped
+    assert r"skill\|with\|pipes" in md, (
+        f"Expected escaped pipes in name within catalog:\n{md}"
+    )
+
+
+def test_catalog_markdown_newlines_in_description_removed(tmp_path: Path):
+    """Newlines in descriptions are collapsed to spaces so the table row stays on one line."""
+    bank = SkillBank(bank_dir=tmp_path / "bank")
+    fm = SkillFrontmatter(
+        name="multi-line-skill",
+        description="First line.\nSecond line.",
+    )
+    skill_dir = tmp_path / "staging" / "multi-line-skill"
+    scaffold_skill_package(skill_dir, fm, "# body\n\n## Workflow\n1. Step.")
+    bank.register_from_dir(skill_dir)
+
+    md = bank.catalog_markdown()
+    for line in md.splitlines():
+        if "multi-line-skill" in line:
+            assert "\n" not in line
+            assert "First line. Second line." in line

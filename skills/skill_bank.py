@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,7 @@ class SkillMeta:
         last_used: Optional[str] = None,
         registered_at: Optional[str] = None,
         is_builtin: bool = False,
+        embedding: Optional[list[float]] = None,
     ):
         self.name = name
         self.usage_count = usage_count
@@ -63,6 +65,9 @@ class SkillMeta:
         self.last_used = last_used
         self.registered_at = registered_at or _now_iso()
         self.is_builtin = is_builtin
+        # Cached OpenAI text-embedding-3-small vector (1536 dims).
+        # None means not yet computed; populated lazily by MUSEAgent.
+        self.embedding: Optional[list[float]] = embedding
 
     # ------------------------------------------------------------------
     def record_use(self) -> None:
@@ -77,7 +82,7 @@ class SkillMeta:
 
     # ------------------------------------------------------------------
     def to_dict(self) -> dict:
-        return {
+        d: dict = {
             "name": self.name,
             "usage_count": self.usage_count,
             "failure_count": self.failure_count,
@@ -85,6 +90,9 @@ class SkillMeta:
             "registered_at": self.registered_at,
             "is_builtin": self.is_builtin,
         }
+        if self.embedding is not None:
+            d["embedding"] = self.embedding
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "SkillMeta":
@@ -95,6 +103,7 @@ class SkillMeta:
             last_used=d.get("last_used"),
             registered_at=d.get("registered_at"),
             is_builtin=d.get("is_builtin", False),
+            embedding=d.get("embedding"),
         )
 
     # ------------------------------------------------------------------
@@ -186,7 +195,13 @@ class SkillBank:
 
         The package's root directory must already exist on disk (it was
         written by SkillCreator or loaded from builtin_skills/).  This
-        method just links it into the registry and writes metadata.
+        method links it into the registry and writes metadata.
+
+        Registration is atomic: files are first written to a temporary
+        directory named ``.{name}.tmp`` inside the bank, then renamed into
+        place with ``os.rename()``.  If the process is interrupted during
+        the copy, the temporary directory is skipped by ``_load_from_disk()``
+        (which ignores dotfile entries) so the bank never loads partial state.
 
         Raises
         ------
@@ -201,12 +216,27 @@ class SkillBank:
                 "Use overwrite=True to replace it."
             )
 
-        # Ensure the package lives inside the bank directory
         target_dir = self._bank_dir / name
+
         if pkg.path.resolve() != target_dir.resolve():
-            if target_dir.exists() and overwrite:
-                shutil.rmtree(target_dir)
-            shutil.copytree(pkg.path, target_dir, dirs_exist_ok=True)
+            # Write to a staging temp dir, then atomically rename.
+            # The temp dir lives in the same directory as the target so that
+            # os.rename() is guaranteed to be an atomic same-filesystem operation.
+            tmp_dir = self._bank_dir / f".{name}.tmp"
+            try:
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir)  # clean up any previous failed attempt
+                shutil.copytree(pkg.path, tmp_dir)
+
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+
+                os.rename(tmp_dir, target_dir)
+            except Exception:
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+
             pkg = load_skill_package(target_dir)
 
         meta = SkillMeta(name=name, is_builtin=is_builtin)
@@ -271,11 +301,17 @@ class SkillBank:
         return yaml.dump(self.catalog(), default_flow_style=False, sort_keys=False)
 
     def catalog_markdown(self) -> str:
-        """Return the catalog as a Markdown table for prompt injection."""
+        """Return the catalog as a Markdown table for prompt injection.
+
+        Pipe characters in skill names or descriptions are escaped as ``\\|``
+        so they do not break the Markdown table structure and corrupt the
+        system prompt injected into the agent.
+        """
         lines = ["| Skill | Description |", "| --- | --- |"]
         for pkg, _ in self._skills.values():
-            desc = pkg.description.replace("\n", " ")
-            lines.append(f"| `{pkg.name}` | {desc} |")
+            name = pkg.name.replace("|", r"\|")
+            desc = pkg.description.replace("\n", " ").replace("|", r"\|")
+            lines.append(f"| `{name}` | {desc} |")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -323,6 +359,12 @@ class SkillBank:
         """Reset failure count after a successful refinement."""
         _, meta = self._require_entry(name)
         meta.reset_failure()
+        meta.save(self._bank_dir / name)
+
+    def update_meta_embedding(self, name: str, embedding: list[float]) -> None:
+        """Store a pre-computed embedding vector in the skill's .meta.json."""
+        _, meta = self._require_entry(name)
+        meta.embedding = embedding
         meta.save(self._bank_dir / name)
 
     # ------------------------------------------------------------------

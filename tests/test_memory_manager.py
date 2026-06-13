@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -130,6 +132,39 @@ def test_ltm_ignores_empty_append(tmp_path: Path):
     ltm.append("")
     ltm.append("   ")
     assert len(ltm) == 0
+
+
+# ---------------------------------------------------------------------------
+# Process-safety regression: concurrent process writes must not corrupt file
+# ---------------------------------------------------------------------------
+
+def _worker_append(ltm_path: str, note: str) -> None:
+    """Subprocess worker: appends one note and exits."""
+    # Re-import inside subprocess so it gets its own LongTermMemory instance.
+    import sys, pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+    from memory.memory_manager import LongTermMemory
+    LongTermMemory(path=pathlib.Path(ltm_path)).append(note)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl not available on Windows")
+def test_ltm_concurrent_process_writes_no_corruption(tmp_path: Path):
+    """Spawn N processes that all append simultaneously; every note must survive."""
+    path = tmp_path / "ltm.md"
+    LongTermMemory(path=path)  # ensure file exists before workers start
+
+    notes = [f"note-{i}" for i in range(20)]
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_worker_append, args=(str(path), n)) for n in notes]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+
+    ltm = LongTermMemory(path=path)
+    content = ltm.read()
+    missing = [n for n in notes if n not in content]
+    assert missing == [], f"Notes lost due to concurrent write corruption: {missing}"
 
 
 # ---------------------------------------------------------------------------

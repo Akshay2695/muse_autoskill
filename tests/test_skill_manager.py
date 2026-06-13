@@ -298,6 +298,50 @@ def test_merge_result_str_failure():
 
 
 # ---------------------------------------------------------------------------
+# H1 regression: embed_fn wired into _similarity / find_merge_candidates
+# ---------------------------------------------------------------------------
+
+def test_find_merge_candidates_uses_embed_fn_when_set(tmp_path: Path):
+    """When embed_fn is supplied, _similarity uses embedding cosine instead of TF-IDF."""
+    bank = make_bank(tmp_path)
+    register_skill(bank, tmp_path, "skill-a", description="Retrieves data from the internet.")
+    register_skill(bank, tmp_path, "skill-b", description="Downloads content from the web.")
+
+    # TF-IDF similarity for these two descriptions is low (different vocabulary).
+    # Force embedding cosine to return 1.0 (identical) so the pair is detected.
+    call_log: list[tuple[str, str]] = []
+
+    def fake_embed(text: str) -> list[float]:
+        call_log.append(text)
+        return [1.0, 0.0]  # all skills map to the same vector → cosine = 1.0
+
+    manager = SkillManager(bank, embed_fn=fake_embed)
+    candidates = manager.find_merge_candidates()
+
+    assert len(candidates) >= 1
+    names = {(a, b) for a, b, _ in candidates}
+    assert ("skill-a", "skill-b") in names or ("skill-b", "skill-a") in names
+    # embed_fn should have been called for both descriptions
+    assert len(call_log) >= 2
+
+
+def test_find_merge_candidates_falls_back_to_tfidf_without_embed_fn(tmp_path: Path):
+    """Without embed_fn, _similarity falls back to TF-IDF and still works."""
+    bank = make_bank(tmp_path)
+    # Two near-identical descriptions — TF-IDF should score them above threshold
+    identical_desc = "Fetches HTML web page content from a URL over HTTP."
+    register_skill(bank, tmp_path, "skill-x", description=identical_desc)
+    register_skill(bank, tmp_path, "skill-y", description=identical_desc)
+
+    manager = SkillManager(bank)  # no embed_fn
+    candidates = manager.find_merge_candidates()
+
+    assert len(candidates) >= 1
+    names = {(a, b) for a, b, _ in candidates}
+    assert ("skill-x", "skill-y") in names or ("skill-y", "skill-x") in names
+
+
+# ---------------------------------------------------------------------------
 # custom embed_fn
 # ---------------------------------------------------------------------------
 

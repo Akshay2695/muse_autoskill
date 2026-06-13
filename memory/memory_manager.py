@@ -31,6 +31,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Deque, Iterator, Optional
 
+try:
+    import fcntl
+    _HAS_FCNTL = True
+except ImportError:  # Windows — graceful degradation
+    _HAS_FCNTL = False
+
 from config import LONG_TERM_MEMORY_FILE
 
 logger = logging.getLogger(__name__)
@@ -108,7 +114,12 @@ class LongTermMemory:
     File-backed long-term memory, persisted as a Markdown bullet list.
 
     The file lives at LONG_TERM_MEMORY_FILE (configurable).  Each note is
-    stored as a `- ` bullet.  The class is thread-safe via a file lock.
+    stored as a `- ` bullet.
+
+    Thread-safety: in-process serialisation via ``threading.Lock``.
+    Process-safety: cross-process serialisation via ``fcntl.flock`` (POSIX).
+    Both layers are held simultaneously so that concurrent threads in this
+    process cannot interleave their flock acquisitions.
 
     Parameters
     ----------
@@ -129,16 +140,15 @@ class LongTermMemory:
         note = note.strip()
         if not note:
             return
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._lock:
-            with self._path.open("a", encoding="utf-8") as f:
-                timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                f.write(f"- [{timestamp}] {note}\n")
+            self._locked_append(f"- [{timestamp}] {note}\n")
         logger.debug("LTM appended: %s", note[:60])
 
     def read(self) -> str:
         """Return the full contents of the memory file."""
         with self._lock:
-            return self._path.read_text(encoding="utf-8")
+            return self._locked_read()
 
     def notes(self) -> list[str]:
         """Return all individual note strings (without the bullet prefix)."""
@@ -153,15 +163,62 @@ class LongTermMemory:
     def clear(self) -> None:
         """Wipe all notes (used in tests / reset workflows)."""
         with self._lock:
-            self._path.write_text("", encoding="utf-8")
+            self._locked_overwrite("")
 
     def replace_all(self, new_content: str) -> None:
         """Replace the entire memory file with *new_content* (used by compression)."""
         with self._lock:
-            self._path.write_text(new_content, encoding="utf-8")
+            self._locked_overwrite(new_content)
 
     def __len__(self) -> int:
         return len(self.notes())
+
+    # ------------------------------------------------------------------
+    # Private file-I/O helpers (always called while self._lock is held)
+    # ------------------------------------------------------------------
+
+    def _locked_read(self) -> str:
+        """Read with a shared (LOCK_SH) cross-process file lock."""
+        with self._path.open("r", encoding="utf-8") as f:
+            if _HAS_FCNTL:
+                fcntl.flock(f, fcntl.LOCK_SH)
+            try:
+                return f.read()
+            finally:
+                if _HAS_FCNTL:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+
+    def _locked_append(self, text: str) -> None:
+        """Append *text* with an exclusive (LOCK_EX) cross-process file lock."""
+        with self._path.open("a", encoding="utf-8") as f:
+            if _HAS_FCNTL:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                f.write(text)
+                f.flush()
+            finally:
+                if _HAS_FCNTL:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+
+    def _locked_overwrite(self, text: str) -> None:
+        """Overwrite the file atomically under an exclusive cross-process lock.
+
+        Opens with ``r+`` (no up-front truncation) so that the exclusive lock
+        is acquired *before* any bytes are destroyed.  Callers that use ``w``
+        mode would truncate the file before the lock is held, creating a window
+        where another process reads empty content.
+        """
+        with self._path.open("r+", encoding="utf-8") as f:
+            if _HAS_FCNTL:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                f.seek(0)
+                f.write(text)
+                f.truncate()
+                f.flush()
+            finally:
+                if _HAS_FCNTL:
+                    fcntl.flock(f, fcntl.LOCK_UN)
 
     # ------------------------------------------------------------------
 

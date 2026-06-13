@@ -36,12 +36,13 @@ from config import (
     MAX_TOKENS,
     MERGE_SIMILARITY_THRESHOLD,
     MODEL_TIMEOUT_SECONDS,
-    OPENAI_API_KEY,
     OPENAI_MODEL,
-    PRUNE_FAILURE_THRESHOLD,
+    build_openai_client,
+    resolve_model,
 )
+from skills.embedding import cosine as _embedding_cosine
 from skills.skill_bank import SkillBank
-from skills.skill_schema import SkillFrontmatter, parse_skill_md
+from skills.skill_schema import parse_skill_md
 
 logger = logging.getLogger(__name__)
 
@@ -112,11 +113,12 @@ class SkillManager:
         *,
         model: Optional[str] = None,
         embed_fn: Optional[EmbedFn] = None,
+        client: Optional[openai.OpenAI] = None,
     ):
         self.skill_bank = skill_bank
-        self.model = model or OPENAI_MODEL
+        self.model = resolve_model(model or OPENAI_MODEL)
         self._embed_fn = embed_fn
-        self._client: Optional[openai.OpenAI] = None
+        self._client: Optional[openai.OpenAI] = client
 
     # ------------------------------------------------------------------
     # Prune
@@ -209,9 +211,9 @@ class SkillManager:
         merged_name = fm.name
 
         # Register the merged skill (overwrite if it clashes with one of the inputs)
-        from skills.skill_schema import scaffold_skill_package, SkillPackage
-        import tempfile, shutil
+        import tempfile
         from pathlib import Path
+        from skills.skill_schema import scaffold_skill_package
 
         with tempfile.TemporaryDirectory(prefix="autoskill_merge_") as tmpdir:
             merged_dir = Path(tmpdir) / merged_name
@@ -251,11 +253,15 @@ class SkillManager:
     # ------------------------------------------------------------------
 
     def _similarity(self, text_a: str, text_b: str) -> float:
-        """Return cosine similarity between two texts."""
+        """Return cosine similarity between two texts.
+
+        Uses real embeddings when ``embed_fn`` is wired; falls back to
+        bag-of-words TF-IDF cosine when it is not.
+        """
         if self._embed_fn is not None:
             vec_a = self._embed_fn(text_a)
             vec_b = self._embed_fn(text_b)
-            return _cosine(vec_a, vec_b)
+            return _embedding_cosine(vec_a, vec_b)
         return _tfidf_cosine(text_a, text_b)
 
     # ------------------------------------------------------------------
@@ -273,11 +279,12 @@ class SkillManager:
 
     def _get_client(self) -> openai.OpenAI:
         if self._client is None:
-            self._client = openai.OpenAI(
-                api_key=OPENAI_API_KEY or None,
-                timeout=MODEL_TIMEOUT_SECONDS,
-            )
+            self._client = build_openai_client(timeout=MODEL_TIMEOUT_SECONDS)
         return self._client
+
+    def set_client(self, client: openai.OpenAI) -> None:
+        """Replace the LLM client (e.g. to share the agent's client)."""
+        self._client = client
 
 
 # ---------------------------------------------------------------------------
@@ -309,10 +316,3 @@ def _tfidf_cosine(a: str, b: str) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(x * x for x in b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)

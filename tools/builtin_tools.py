@@ -13,12 +13,9 @@ message so the agent can still run end-to-end in tests.
 
 from __future__ import annotations
 
-import html
+import inspect
 import json
 import logging
-import re
-import urllib.parse
-import urllib.request
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -49,6 +46,44 @@ READ_SKILL_TOOL = {
     },
 }
 
+SKILL_RUN_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "skill_run",
+        "description": (
+            "Execute a registered code skill and return its concrete output. "
+            "Use this after read_skill/skill_create when you need to actually run "
+            "the skill's script and capture stdout/stderr."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill_name": {
+                    "type": "string",
+                    "description": "Registered skill name to execute.",
+                },
+                "inputs": {
+                    "type": "object",
+                    "description": (
+                        "Input values for the skill as a JSON object. Keys should "
+                        "match the skill's declared input names where possible."
+                    ),
+                    "default": {},
+                },
+                "allow_network": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether this execution needs outbound network access. "
+                        "Default false for safer sandboxing."
+                    ),
+                    "default": False,
+                },
+            },
+            "required": ["skill_name"],
+        },
+    },
+}
+
 SKILL_CREATE_TOOL = {
     "type": "function",
     "function": {
@@ -64,7 +99,14 @@ SKILL_CREATE_TOOL = {
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Kebab-case identifier for the new skill.",
+                    "description": (
+                        "Kebab-case identifier for the new skill. "
+                        "MUST be a generic, reusable capability name (e.g. "
+                        "'run-python-snippet', 'parse-csv-data', 'call-rest-api') "
+                        "— NOT a task-specific name like 'generate_fibonacci_list'. "
+                        "The skill must be useful for any similar future task, not "
+                        "just the current one."
+                    ),
                 },
                 "description": {
                     "type": "string",
@@ -91,6 +133,14 @@ SKILL_CREATE_TOOL = {
                         "False means the skill is doc-only (SKILL.md only)."
                     ),
                 },
+                "needs_network": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether the skill needs outbound internet access during "
+                        "test execution (e.g. downloading files, calling external APIs). "
+                        "Set to true only when the skill must reach the internet to pass its tests."
+                    ),
+                },
                 "workflow": {
                     "type": "string",
                     "description": (
@@ -98,7 +148,7 @@ SKILL_CREATE_TOOL = {
                     ),
                 },
             },
-            "required": ["name", "description", "purpose"],
+            "required": ["name"],
         },
     },
 }
@@ -177,6 +227,7 @@ FINAL_ANSWER_TOOL = {
 ALL_TOOLS: list[dict] = [
     READ_SKILL_TOOL,
     SKILL_CREATE_TOOL,
+    SKILL_RUN_TOOL,
     WEB_SEARCH_TOOL,
     APPEND_MEMORY_TOOL,
     FINAL_ANSWER_TOOL,
@@ -226,6 +277,19 @@ class ToolDispatcher:
         if handler is None:
             return f"ERROR: unknown tool '{tool_name}'"
         try:
+            # Strip any hallucinated kwargs the LLM invented that the handler
+            # doesn't accept, to prevent TypeError crashes.
+            try:
+                sig = inspect.signature(handler)
+                valid_params = set(sig.parameters)
+                has_var_keyword = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if not has_var_keyword:
+                    arguments = {k: v for k, v in arguments.items() if k in valid_params}
+            except (ValueError, TypeError):
+                pass
             result = handler(**arguments)
             if not isinstance(result, str):
                 result = json.dumps(result, ensure_ascii=False, default=str)
@@ -249,55 +313,64 @@ def _stub_skill_create(**kwargs) -> str:
     )
 
 
+def _stub_skill_run(**kwargs) -> str:
+    return (
+        "skill_run is not yet fully implemented. "
+        f"Received request: {json.dumps(kwargs)}"
+    )
+
+
 # ---------------------------------------------------------------------------
-# Real web_search via DuckDuckGo HTML (no API key required)
+# Real web_search via Tavily API
 # ---------------------------------------------------------------------------
-
-_DDG_URL = "https://html.duckduckgo.com/html/?q={query}"
-_USER_AGENT = "Mozilla/5.0 (compatible; MUSE-Autoskill/1.0)"
-_RESULT_RE = re.compile(
-    r'<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
-    r'.*?<a[^>]+class="result__snippet"[^>]*>(.*?)</a>',
-    re.DOTALL,
-)
-
-
-def _strip_tags(text: str) -> str:
-    return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
-
 
 def _real_web_search(query: str, num_results: int = 5) -> str:
     """
-    Fetch results from DuckDuckGo HTML endpoint.
+    Search the web using the Tavily API.
 
-    Returns a Markdown-formatted list of results.  Falls back to an error
-    message on network / parsing failure so the agent can observe it.
+    Requires TAVILY_API_KEY to be set in the environment.
+    Returns a Markdown-formatted list of results, or an error message
+    the agent can observe and act on.
     """
-    url = _DDG_URL.format(query=urllib.parse.quote_plus(query))
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    from config import TAVILY_API_KEY
+
+    if not TAVILY_API_KEY:
+        return (
+            "web_search error: TAVILY_API_KEY is not set. "
+            "Export TAVILY_API_KEY=<your-key> and retry."
+        )
+
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
-            body = resp.read().decode("utf-8", errors="replace")
+        from tavily import TavilyClient
+    except ImportError:
+        return (
+            "web_search error: tavily-python is not installed. "
+            "Run: pip install tavily-python"
+        )
+
+    try:
+        client = TavilyClient(api_key=TAVILY_API_KEY)
+        response = client.search(
+            query=query,
+            max_results=num_results,
+            search_depth="basic",
+        )
     except Exception as exc:
-        logger.warning("web_search network error: %s", exc)
+        logger.warning("web_search Tavily error: %s", exc)
         return f"web_search error: {exc}"
 
-    results = []
-    for m in _RESULT_RE.finditer(body):
-        href, title_raw, snippet_raw = m.group(1), m.group(2), m.group(3)
-        title = _strip_tags(title_raw)
-        snippet = _strip_tags(snippet_raw)
-        # DuckDuckGo wraps URLs; unwrap if needed
-        parsed = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-        url_clean = parsed.get("uddg", [href])[0]
-        results.append(f"- **{title}**\n  {url_clean}\n  {snippet}")
-        if len(results) >= num_results:
-            break
-
-    if not results:
+    raw_results = response.get("results", [])
+    if not raw_results:
         return f"web_search: no results found for query {query!r}."
 
-    return f"## Search results for: {query}\n\n" + "\n\n".join(results)
+    lines = []
+    for r in raw_results[:num_results]:
+        title = r.get("title", "(no title)")
+        url = r.get("url", "")
+        snippet = r.get("content", "").strip()
+        lines.append(f"- **{title}**\n  {url}\n  {snippet}")
+
+    return f"## Search results for: {query}\n\n" + "\n\n".join(lines)
 
 
 def _stub_append_memory(note: str) -> str:
@@ -313,6 +386,7 @@ def build_default_dispatcher() -> ToolDispatcher:
     """
     dispatcher = ToolDispatcher()
     dispatcher.register("skill_create", _stub_skill_create)
+    dispatcher.register("skill_run", _stub_skill_run)
     dispatcher.register("web_search", _real_web_search)
     dispatcher.register("append_memory", _stub_append_memory)
     return dispatcher

@@ -28,9 +28,10 @@ import openai
 from config import (
     MAX_TOKENS,
     MODEL_TIMEOUT_SECONDS,
-    OPENAI_API_KEY,
     OPENAI_MODEL,
     PRUNE_FAILURE_THRESHOLD,
+    build_openai_client,
+    resolve_model,
 )
 from skills.skill_bank import SkillBank
 from skills.skill_evaluator import EvaluationResult, SkillEvaluator
@@ -108,11 +109,12 @@ class SkillRefiner:
         evaluator: SkillEvaluator,
         *,
         model: Optional[str] = None,
+        client: Optional[openai.OpenAI] = None,
     ):
         self.skill_bank = skill_bank
         self.evaluator = evaluator
-        self.model = model or OPENAI_MODEL
-        self._client: Optional[openai.OpenAI] = None
+        self.model = resolve_model(model or OPENAI_MODEL)
+        self._client: Optional[openai.OpenAI] = client
 
     # ------------------------------------------------------------------
     # Public API
@@ -253,10 +255,18 @@ class SkillRefiner:
 
     @staticmethod
     def _sync_back(src: Path, dst: Path) -> None:
-        """Overwrite dst with the contents of src (same tree structure)."""
+        """Overwrite dst with the contents of src (same tree structure).
+
+        Dotfiles (.memory.md, .meta.json) are explicitly skipped: they are
+        owned by SkillBank and must not be replaced with stale snapshots from
+        the refinement working copy — doing so would lose memory notes appended
+        to the live skill during the refinement window.
+        """
         for src_file in src.rglob("*"):
             if src_file.is_dir():
                 continue
+            if src_file.name.startswith("."):
+                continue  # bank-managed: .memory.md, .meta.json
             rel = src_file.relative_to(src)
             dst_file = dst / rel
             dst_file.parent.mkdir(parents=True, exist_ok=True)
@@ -277,8 +287,9 @@ class SkillRefiner:
 
     def _get_client(self) -> openai.OpenAI:
         if self._client is None:
-            self._client = openai.OpenAI(
-                api_key=OPENAI_API_KEY or None,
-                timeout=MODEL_TIMEOUT_SECONDS,
-            )
+            self._client = build_openai_client(timeout=MODEL_TIMEOUT_SECONDS)
         return self._client
+
+    def set_client(self, client: openai.OpenAI) -> None:
+        """Replace the LLM client (e.g. to share the agent's client)."""
+        self._client = client

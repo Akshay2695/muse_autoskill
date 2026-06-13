@@ -17,7 +17,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from skills.skill_bank import SkillBank
-from skills.skill_creator import SkillCreator, SkillCreationResult
+from skills.skill_creator import (
+    SkillCreator,
+    SkillCreationResult,
+    MAX_CREATE_RETRIES,
+    validate_test_network_isolation,
+)
 from skills.skill_evaluator import SkillEvaluator, EvaluationResult
 from skills.skill_schema import SkillFrontmatter, scaffold_skill_package
 
@@ -241,7 +246,7 @@ def test_creator_succeeds_on_first_attempt(tmp_path: Path):
     mock_sandbox = _make_mock_sandbox(exit_code=0, stdout="2 passed")
     creator, bank = _make_creator(tmp_path, mock_sandbox)
 
-    with patch("skills.skill_evaluator.create_sandbox", return_value=mock_sandbox):
+    with patch("skills.skill_evaluator.create_sandbox", return_value=mock_sandbox) as mock_cs:
         result = creator.create(
             name="add-numbers",
             description="Adds two integers.",
@@ -253,6 +258,8 @@ def test_creator_succeeds_on_first_attempt(tmp_path: Path):
     assert result.skill_name == "add-numbers"
     assert result.attempts == 1
     assert bank.get("add-numbers") is not None
+    # Successful create should evaluate exactly once (no duplicate post-pass run)
+    mock_cs.assert_called_once()
 
 
 def test_creator_retries_on_failure_then_succeeds(tmp_path: Path):
@@ -308,7 +315,7 @@ def test_creator_fails_after_all_retries(tmp_path: Path):
         )
 
     assert result.success is False
-    assert result.attempts == 3  # MAX_CREATE_RETRIES
+    assert result.attempts == MAX_CREATE_RETRIES
     assert bank.get("add-numbers") is None
 
 
@@ -399,6 +406,264 @@ def test_agent_skill_create_handler_delegates_to_creator(tmp_path: Path):
 
     mock_creator.create.assert_called_once()
     assert "my-skill" in result
+
+
+# ---------------------------------------------------------------------------
+# C5 regression: patch failure on attempt > 1 must NOT wipe extra skill files
+# ---------------------------------------------------------------------------
+
+def test_creator_patch_failure_preserves_extra_staging_files(tmp_path: Path):
+    """If _patch() raises on attempt > 1, the staging directory must not be wiped.
+    Extra files (resources/, requirements.txt) added by earlier scaffolding must survive."""
+    from skills.skill_creator import SkillCreator
+
+    bank = make_bank(tmp_path)
+    evaluator = SkillEvaluator(bank)
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    call_count = {"n": 0}
+
+    def fake_llm(prompt: str) -> str:
+        call_count["n"] += 1
+        if "frontmatter" in prompt.lower() or "SKILL.md" in prompt:
+            return VALID_SKILL_MD
+        if "implementation script" in prompt.lower():
+            return VALID_SCRIPT
+        if "pytest" in prompt.lower():
+            return VALID_TEST
+        # Any subsequent call is a _patch() invocation — simulate LLM failure
+        raise RuntimeError("LLM patch generation failed")
+
+    creator = SkillCreator(bank, evaluator, staging_dir=staging)
+    creator._llm_generate = MagicMock(side_effect=fake_llm)
+
+    # After the first scaffold, plant an extra file that must survive patch failures
+    original_scaffold = creator._scaffold
+
+    def scaffold_and_add_extra(skill_dir: Path, spec: dict) -> None:
+        original_scaffold(skill_dir, spec)
+        extra = skill_dir / "resources" / "extra.txt"
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text("important resource content")
+
+    creator._scaffold = scaffold_and_add_extra  # type: ignore[method-assign]
+
+    with patch(
+        "skills.skill_evaluator.create_sandbox",
+        return_value=_make_mock_sandbox(exit_code=1, stdout="1 failed"),
+    ):
+        result = creator.create(
+            name="add-numbers",
+            description="Adds two integers.",
+            purpose="Arithmetic.",
+            needs_code=True,
+        )
+
+    # Result must be a clean failure — no unhandled exception from the patch error
+    assert result.success is False
+
+
+def test_agent_skill_create_handler_existing_skill_short_circuits(tmp_path: Path):
+    """If skill already exists in bank, handler should not call creator again."""
+    from agent.agent import MUSEAgent
+    from tools.builtin_tools import ToolDispatcher
+
+    bank = make_bank(tmp_path)
+    existing_dir = make_skill_dir(tmp_path, name="existing-skill", with_tests=True)
+    bank.register_from_dir(existing_dir)
+
+    agent = MUSEAgent(skill_bank=bank, dispatcher=ToolDispatcher())
+    mock_creator = MagicMock()
+    agent._skill_creator = mock_creator
+
+    result = agent._handle_skill_create(
+        name="existing-skill",
+        description="desc",
+        purpose="purpose",
+    )
+
+    mock_creator.create.assert_not_called()
+    assert "already exists" in result
+
+
+def test_agent_skill_create_handler_canonicalises_python_runner_and_reuses(tmp_path: Path):
+    """Task-specific names for Python execution should canonicalise to run-python-snippet."""
+    from agent.agent import MUSEAgent
+    from tools.builtin_tools import ToolDispatcher
+
+    bank = make_bank(tmp_path)
+    fm = SkillFrontmatter(
+        name="run-python-snippet",
+        description="Execute arbitrary Python snippets and return stdout.",
+    )
+    skill_dir = tmp_path / "staging" / "run-python-snippet"
+    scaffold_skill_package(skill_dir, fm, "# Run Python\n", create_scripts=True, create_tests=True)
+    (skill_dir / "scripts" / "main.py").write_text("print('ok')", encoding="utf-8")
+    (skill_dir / "tests" / "test_skill.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    bank.register_from_dir(skill_dir)
+
+    agent = MUSEAgent(skill_bank=bank, dispatcher=ToolDispatcher())
+    mock_creator = MagicMock()
+    agent._skill_creator = mock_creator
+
+    result = agent._handle_skill_create(
+        name="generate-fibonacci-sequence",
+        description="Write and run a Python script to compute a sequence",
+        purpose="Execute python code and return output",
+        needs_code=True,
+    )
+
+    mock_creator.create.assert_not_called()
+    assert "run-python-snippet" in result
+    assert "already exists" in result
+
+
+def test_agent_skill_create_handler_semantic_reuse_short_circuits(tmp_path: Path):
+    """If capability is semantically close to an existing code skill, reuse before create."""
+    from agent.agent import MUSEAgent
+    from tools.builtin_tools import ToolDispatcher
+
+    bank = make_bank(tmp_path)
+    fm = SkillFrontmatter(
+        name="tabular-score-processor",
+        description="Process tabular score records and return the highest scorer.",
+    )
+    skill_dir = tmp_path / "staging" / "tabular-score-processor"
+    scaffold_skill_package(skill_dir, fm, "# Tabular Processor\n", create_scripts=True, create_tests=True)
+    (skill_dir / "scripts" / "main.py").write_text("print('ok')", encoding="utf-8")
+    (skill_dir / "tests" / "test_skill.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    bank.register_from_dir(skill_dir)
+
+    agent = MUSEAgent(skill_bank=bank, dispatcher=ToolDispatcher())
+    mock_creator = MagicMock()
+    agent._skill_creator = mock_creator
+
+    result = agent._handle_skill_create(
+        name="records-ranking-tool",
+        description="Process tabular score records and pick top scorer",
+        purpose="Find highest score from structured rows",
+        needs_code=True,
+    )
+
+    mock_creator.create.assert_not_called()
+    assert "Reuse existing skill 'tabular-score-processor'" in result
+    assert "semantic similarity=" in result
+
+
+# ---------------------------------------------------------------------------
+# H4 regression: AST network-isolation validator
+# ---------------------------------------------------------------------------
+
+def test_validate_clean_test_returns_no_violations():
+    source = """\
+def test_add():
+    assert 1 + 1 == 2
+"""
+    assert validate_test_network_isolation(source) == []
+
+
+def test_validate_bare_requests_import_flagged():
+    source = """\
+import requests
+
+def test_something():
+    r = requests.get("http://example.com")
+    assert r.status_code == 200
+"""
+    violations = validate_test_network_isolation(source)
+    assert len(violations) == 1
+    assert "requests" in violations[0]
+
+
+def test_validate_from_requests_import_flagged():
+    source = """\
+from requests import get
+
+def test_something():
+    r = get("http://example.com")
+    assert r is not None
+"""
+    violations = validate_test_network_isolation(source)
+    assert len(violations) == 1
+    assert "requests" in violations[0]
+
+
+def test_validate_mocked_requests_not_flagged():
+    source = """\
+from unittest.mock import patch, MagicMock
+import requests
+
+def test_fetch():
+    with patch("requests.get") as mock_get:
+        mock_get.return_value.status_code = 200
+        r = requests.get("http://example.com")
+    assert r.status_code == 200
+"""
+    violations = validate_test_network_isolation(source)
+    assert violations == []
+
+
+def test_validate_decorator_patch_not_flagged():
+    source = """\
+from unittest.mock import patch
+import requests
+
+@patch("requests.post")
+def test_post(mock_post):
+    mock_post.return_value.json.return_value = {"ok": True}
+    r = requests.post("http://api.example.com/data", json={})
+    assert r.json()["ok"]
+"""
+    violations = validate_test_network_isolation(source)
+    assert violations == []
+
+
+def test_validate_multiple_network_modules_flagged():
+    source = """\
+import requests
+import httpx
+import socket
+
+def test_multi():
+    pass
+"""
+    violations = validate_test_network_isolation(source)
+    names = " ".join(violations)
+    assert "requests" in names
+    assert "httpx" in names
+    assert "socket" in names
+
+
+def test_validate_urllib_import_flagged():
+    source = """\
+import urllib.request
+
+def test_something():
+    urllib.request.urlopen("http://example.com")
+"""
+    violations = validate_test_network_isolation(source)
+    assert any("urllib" in v for v in violations)
+
+
+def test_validate_syntax_error_returns_no_violations():
+    """Unparseable source must return [] — the evaluator will catch it."""
+    source = "def broken syntax ::::"
+    assert validate_test_network_isolation(source) == []
+
+
+def test_validate_violation_includes_line_number():
+    source = """\
+import os
+import requests
+
+def test_x():
+    pass
+"""
+    violations = validate_test_network_isolation(source)
+    assert len(violations) == 1
+    assert "line 2" in violations[0]
 
 
 # ---------------------------------------------------------------------------

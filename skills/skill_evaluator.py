@@ -100,6 +100,7 @@ class SkillEvaluator:
         *,
         register_on_pass: bool = True,
         overwrite: bool = False,
+        allow_network: bool = False,
     ) -> EvaluationResult:
         """
         Evaluate a skill directory.
@@ -118,8 +119,27 @@ class SkillEvaluator:
         pkg = load_skill_package(skill_dir)
 
         if not pkg.has_tests:
+            if pkg.has_scripts:
+                # Code skill with no tests — refuse to auto-pass.
+                # The skill creator must generate a tests/test_skill.py first.
+                logger.warning(
+                    "Skill '%s' has scripts but no tests — FAILING (tests required).",
+                    pkg.name,
+                )
+                return EvaluationResult(
+                    skill_name=pkg.name,
+                    passed=False,
+                    error_trace=(
+                        f"Skill '{pkg.name}' has executable code in scripts/ but no "
+                        "tests/ directory. Tests are required for all code skills. "
+                        "Add a tests/test_skill.py that mocks external calls and "
+                        "verifies the script logic, then re-evaluate."
+                    ),
+                )
+            # Pure doc-only skill (no scripts, no tests) — safe to register
+            # as a reference/documentation skill (e.g. builtin web-search).
             logger.info(
-                "Skill '%s' has no tests — treating as passed (doc-only).",
+                "Skill '%s' has no scripts or tests — registering as doc-only.",
                 pkg.name,
             )
             result = EvaluationResult(
@@ -133,7 +153,7 @@ class SkillEvaluator:
             return result
 
         logger.info("Evaluating skill '%s' in sandbox...", pkg.name)
-        with create_sandbox(image=self.sandbox_image) as sandbox:
+        with create_sandbox(image=self.sandbox_image, allow_network=allow_network) as sandbox:
             test_output, passed, error_trace = self._run_tests(sandbox, pkg)
 
         result = EvaluationResult(
@@ -173,16 +193,18 @@ class SkillEvaluator:
         # Upload entire skill directory as individual files
         self._upload_dir(sandbox, pkg.path, remote_skill_dir)
 
-        # Install pytest (and any requirements.txt if present)
-        sandbox.pip_install("pytest")
+        # pytest and requests are pre-installed in the sandbox startup command.
+        # Only install skill-specific requirements if present.
         req_file = pkg.path / "requirements.txt"
         if req_file.exists():
             remote_req = sandbox.upload(req_file, remote_name="requirements.txt")
             sandbox.run(f"pip install --quiet -r {remote_req}")
 
-        # Run pytest on the tests/ directory
+        # Run pytest with the skill directory on PYTHONPATH so test files can
+        # import the skill's own modules (e.g. `from skill import ...`).
         run_result: SandboxRunResult = sandbox.run_with_timeout(
-            f"python -m pytest {remote_skill_dir}/tests -v --tb=short 2>&1",
+            f"PYTHONPATH={remote_skill_dir} python -m pytest {remote_skill_dir}/tests"
+            f" -v --tb=short --rootdir={remote_skill_dir} 2>&1",
             timeout=self.timeout,
         )
 
@@ -223,7 +245,7 @@ class SkillEvaluator:
             # Use upload_content for text files, raw bytes otherwise
             try:
                 text = content.decode("utf-8")
-                sandbox.upload_content(text, remote_name=f"{pkg_rel(remote_dir, rel)}")
+                sandbox.upload_content(text, remote_name=f"{remote_dir}/{rel}")
             except UnicodeDecodeError:
                 # Binary file — write via base64 round-trip
                 import base64

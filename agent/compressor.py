@@ -105,11 +105,12 @@ class ContextCompressor:
         """
         compressed = False
 
-        # Level-1: per-node
+        # Level-1: per-node (never compress system messages — they contain the skill catalog)
         for node in self.ctx.active_chain():
             if (
                 not node.is_node_compressed
                 and not node.is_summary
+                and node.role != "system"
                 and node.token_estimate >= NODE_COMPRESS_TOKEN_THRESHOLD
             ):
                 self._compress_node_l1(node)
@@ -152,6 +153,18 @@ class ContextCompressor:
     # Level-2: window-based context collapse
     # ------------------------------------------------------------------
 
+    # Keywords whose presence marks a node as too important to compress away
+    _IMPORTANT_KEYWORDS = (
+        "traceback", "assertionerror", "error:", "failed", "fail:",
+        "syntaxerror", "nameerror", "typeerror", "valueerror",
+        "error_trace", "[fail]", "pytest", "exception",
+    )
+
+    def _is_important_node(self, node: ConversationNode) -> bool:
+        """Return True if the node contains error/failure content that must be preserved."""
+        text = node.active_content().lower()
+        return any(kw in text for kw in self._IMPORTANT_KEYWORDS)
+
     def _compress_context_l2(self) -> None:
         chain = self.ctx.active_chain()
         n = len(chain)
@@ -164,9 +177,30 @@ class ContextCompressor:
             logger.debug("L2 skip: protected window covers entire chain (%d nodes)", n)
             return
 
+        middle_start = keep_first
+        middle_end = n - keep_last  # exclusive index into chain
+
+        # Content-aware pinning: find the last important node in the middle
+        # and shrink the collapse window to stop before it, preserving error
+        # traces and test failures verbatim in the active chain.
+        last_important_idx: Optional[int] = None
+        for i in range(middle_end - 1, middle_start - 1, -1):
+            if self._is_important_node(chain[i]):
+                last_important_idx = i
+                break
+
+        if last_important_idx is not None:
+            logger.info(
+                "L2 pinning important node at chain[%d] — shrinking middle from [%d:%d] to [%d:%d]",
+                last_important_idx, middle_start, middle_end,
+                middle_start, last_important_idx,
+            )
+            middle_end = last_important_idx
+
         # The middle window is what we collapse
-        middle = chain[keep_first : n - keep_last]
+        middle = chain[middle_start:middle_end]
         if not middle:
+            logger.debug("L2 skip: no compressible nodes after pinning important ones")
             return
 
         logger.info(
@@ -181,9 +215,10 @@ class ContextCompressor:
             logger.warning("L2 compression LLM call failed: %s", exc)
             return
 
-        # Build a summary node that sits between the kept-first and kept-last
-        first_kept_node = chain[keep_first - 1] if keep_first > 0 else None
-        last_kept_node = chain[n - keep_last] if keep_last > 0 else None
+        # Build a summary node that sits between the kept-first and the first
+        # node after the (possibly shrunk) middle window.
+        first_kept_node = chain[middle_start - 1] if middle_start > 0 else None
+        last_kept_node = chain[middle_end] if middle_end < n else None
 
         summary_node = ConversationNode(
             role="assistant",
@@ -194,7 +229,7 @@ class ContextCompressor:
         )
         self.ctx._nodes[summary_node.node_id] = summary_node
 
-        # Re-wire the first of the kept-last nodes to point at the summary
+        # Re-wire the first node after the collapsed middle to point at the summary
         if last_kept_node is not None:
             last_kept_node.parent_id = summary_node.node_id
 

@@ -16,7 +16,7 @@ import importlib.util
 from agent.agent import MUSEAgent, create_agent, save_session, resume_agent
 from memory.memory_manager import MemoryManager
 from skills.skill_bank import SkillBank
-from tools.builtin_tools import ToolDispatcher, _real_web_search, _strip_tags  # noqa: F401
+from tools.builtin_tools import ToolDispatcher, _real_web_search
 
 
 def _load_cli():
@@ -110,52 +110,58 @@ def test_resumed_agent_context_is_independent(tmp_path: Path):
 # Phase 9: web_search
 # ---------------------------------------------------------------------------
 
-def test_strip_tags_removes_html():
-    assert _strip_tags("<b>Hello</b> <em>world</em>") == "Hello world"
-    assert _strip_tags("&amp; &lt; &gt;") == "& < >"
-    assert _strip_tags("plain text") == "plain text"
+def test_real_web_search_returns_error_when_no_api_key():
+    with patch("tools.builtin_tools._real_web_search", wraps=_real_web_search):
+        with patch("config.TAVILY_API_KEY", ""):
+            result = _real_web_search("python tutorial", num_results=3)
+    assert "TAVILY_API_KEY" in result or "error" in result.lower()
 
 
-def test_real_web_search_returns_error_on_network_failure():
-    with patch("urllib.request.urlopen", side_effect=OSError("no network")):
+def test_real_web_search_returns_error_on_client_failure():
+    mock_client = MagicMock()
+    mock_client.search.side_effect = OSError("connection refused")
+    with patch("config.TAVILY_API_KEY", "fake-key"), \
+         patch("tavily.TavilyClient", return_value=mock_client):
         result = _real_web_search("python tutorial", num_results=3)
     assert "error" in result.lower()
 
 
-def test_real_web_search_returns_no_results_on_empty_page():
-    mock_resp = MagicMock()
-    mock_resp.read.return_value = b"<html><body>nothing here</body></html>"
-    mock_resp.__enter__ = lambda s: s
-    mock_resp.__exit__ = MagicMock(return_value=False)
-    with patch("urllib.request.urlopen", return_value=mock_resp):
+def test_real_web_search_returns_no_results_on_empty_response():
+    mock_client = MagicMock()
+    mock_client.search.return_value = {"results": []}
+    with patch("config.TAVILY_API_KEY", "fake-key"), \
+         patch("tavily.TavilyClient", return_value=mock_client):
         result = _real_web_search("xyzzy obscure query", num_results=3)
     assert "no results" in result.lower()
 
 
 def test_real_web_search_parses_results():
-    fake_html = b"""
-    <html><body>
-    <a class="result__a" href="https://example.com">Example Title</a>
-    <a class="result__snippet">A short snippet about example.</a>
-    </body></html>
-    """
-    mock_resp = MagicMock()
-    mock_resp.read.return_value = fake_html
-    mock_resp.__enter__ = lambda s: s
-    mock_resp.__exit__ = MagicMock(return_value=False)
-    with patch("urllib.request.urlopen", return_value=mock_resp):
+    mock_client = MagicMock()
+    mock_client.search.return_value = {
+        "results": [
+            {"title": "Example Title", "url": "https://example.com", "content": "A short snippet."},
+        ]
+    }
+    with patch("config.TAVILY_API_KEY", "fake-key"), \
+         patch("tavily.TavilyClient", return_value=mock_client):
         result = _real_web_search("example", num_results=5)
     assert "Example Title" in result
-    assert "example.com" in result or "snippet" in result.lower()
+    assert "example.com" in result
 
 
 def test_web_search_registered_in_default_dispatcher():
-    from tools.builtin_tools import build_default_dispatcher, _real_web_search
+    from tools.builtin_tools import (
+        build_default_dispatcher,
+        _real_web_search,
+        _stub_skill_run,
+    )
     d = build_default_dispatcher()
     assert "web_search" in d.registered_names()
+    assert "skill_run" in d.registered_names()
     # The registered handler should be the real one (not the stub)
     handler = d._handlers["web_search"]
     assert handler is _real_web_search
+    assert d._handlers["skill_run"] is _stub_skill_run
 
 
 # ---------------------------------------------------------------------------

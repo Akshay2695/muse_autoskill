@@ -24,7 +24,9 @@ import logging
 import os
 import tarfile
 import tempfile
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -35,6 +37,7 @@ from docker.models.containers import Container
 
 from config import (
     EXEC_CODE_TIMEOUT_SECONDS,
+    MAX_CONCURRENT_SANDBOXES,
     SANDBOX_IMAGE,
     SANDBOX_INPUT_DIR,
     SANDBOX_OUTPUT_DIR,
@@ -43,6 +46,11 @@ from config import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Process-global semaphore that caps the number of simultaneously live Docker
+# containers.  Acquired before a container is created; released in close().
+# Prevents runaway skill_create calls from exhausting Docker resources.
+_SANDBOX_SEMAPHORE: threading.Semaphore = threading.Semaphore(MAX_CONCURRENT_SANDBOXES)
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +98,9 @@ class SandboxHandle:
     container: Container
     image: str = SANDBOX_IMAGE
     _closed: bool = field(default=False, repr=False)
+    # True when this handle holds one slot of _SANDBOX_SEMAPHORE.
+    # Released exactly once in close(); never released by direct construction.
+    _holds_semaphore: bool = field(default=False, repr=False)
 
     # ------------------------------------------------------------------
     # Run
@@ -120,15 +131,26 @@ class SandboxHandle:
             [f"{k}={v}" for k, v in env.items()] if env else None
         )
 
-        try:
-            exit_code, output = self.container.exec_run(
+        def _exec():
+            return self.container.exec_run(
                 cmd=["/bin/sh", "-c", command],
                 workdir=workdir,
                 environment=env_list,
                 demux=True,
-                # Docker SDK does not natively support per-exec timeout, so
-                # we wrap the command with `timeout` if available.
             )
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(_exec)
+                try:
+                    exit_code, output = future.result(timeout=timeout)
+                except FuturesTimeout:
+                    logger.warning(
+                        "sandbox_run timed out after %ds: %s", timeout, command[:80]
+                    )
+                    return SandboxRunResult(
+                        exit_code=1, stdout="", stderr="Command timed out.", timed_out=True
+                    )
             stdout_bytes, stderr_bytes = output if output else (b"", b"")
             stdout = (stdout_bytes or b"").decode("utf-8", errors="replace")
             stderr = (stderr_bytes or b"").decode("utf-8", errors="replace")
@@ -188,24 +210,27 @@ class SandboxHandle:
 
     def upload_content(self, content: str, remote_name: str) -> str:
         """
-        Write *content* (a string) directly into /sandbox/inputs/<remote_name>.
+        Write *content* (a string) to *remote_name* inside the container.
 
+        *remote_name* may be a plain filename or an absolute path.
+        The parent directory is created automatically.
         Returns the full remote path.
         """
+        import base64
+        import posixpath
         self._require_open()
-        self.run(f"mkdir -p {SANDBOX_INPUT_DIR}")
 
-        encoded = content.encode("utf-8")
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name=remote_name)
-            info.size = len(encoded)
-            tar.addfile(info, io.BytesIO(encoded))
-        buf.seek(0)
+        remote_path = remote_name if remote_name.startswith("/") else f"{SANDBOX_INPUT_DIR}/{remote_name}"
+        parent_dir = posixpath.dirname(remote_path)
 
-        self.container.put_archive(SANDBOX_INPUT_DIR, buf.read())
-        remote_path = f"{SANDBOX_INPUT_DIR}/{remote_name}"
-        logger.debug("Uploaded content → %s (%d bytes)", remote_path, len(encoded))
+        # Ensure parent directory exists
+        self.run(f"mkdir -p {parent_dir}")
+
+        # Write via base64 to avoid shell quoting issues with arbitrary content
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        self.run(f"echo {_shell_quote(b64)} | base64 -d > {_shell_quote(remote_path)}")
+
+        logger.debug("Uploaded content → %s (%d bytes)", remote_path, len(content))
         return remote_path
 
     def download(self, remote_path: str, local_dir: Path) -> Path:
@@ -251,18 +276,65 @@ class SandboxHandle:
     # ------------------------------------------------------------------
 
     def close(self, *, remove: bool = True) -> None:
-        """Stop and optionally remove the container."""
+        """Stop and optionally remove the container.
+
+        Stop and remove are attempted as *independent* operations so that a
+        failure in ``stop()`` never prevents a ``remove()`` attempt.  If
+        ``remove()`` also fails, a last-ditch force-remove via the low-level
+        Docker API is attempted so the container is never left dangling.
+        The global ``_SANDBOX_SEMAPHORE`` slot is released in a ``finally``
+        block so it is freed regardless of stop/remove failures.
+        """
         if self._closed:
             return
+        # Mark closed immediately — if any call below re-enters close(), it
+        # becomes a no-op rather than starting a second cleanup cycle.
+        self._closed = True
+
         try:
             self.container.stop(timeout=5)
-            if remove:
-                self.container.remove(force=True)
+        except Exception as exc:
+            logger.warning(
+                "sandbox stop() failed for %s: %s — attempting remove anyway.",
+                self.sandbox_id[:8],
+                exc,
+            )
+
+        if not remove:
+            logger.debug("Closed sandbox %s (container kept)", self.sandbox_id[:8])
+            self._release_semaphore()
+            return
+
+        container_id = self.container.id
+        try:
+            self.container.remove(force=True)
             logger.debug("Closed sandbox %s", self.sandbox_id[:8])
         except Exception as exc:
-            logger.warning("Error closing sandbox %s: %s", self.sandbox_id[:8], exc)
+            logger.warning(
+                "sandbox remove() failed for %s: %s — attempting low-level force-remove.",
+                self.sandbox_id[:8],
+                exc,
+            )
+            try:
+                _get_docker_client().api.remove_container(container_id, force=True)
+                logger.debug(
+                    "Force-removed container %s via low-level API.", container_id[:12]
+                )
+            except Exception as api_exc:
+                logger.error(
+                    "Low-level force-remove also failed for container %s: %s — "
+                    "container may leak.",
+                    container_id[:12],
+                    api_exc,
+                )
         finally:
-            self._closed = True
+            self._release_semaphore()
+
+    def _release_semaphore(self) -> None:
+        """Release the global semaphore slot exactly once."""
+        if self._holds_semaphore:
+            self._holds_semaphore = False
+            _SANDBOX_SEMAPHORE.release()
 
     def __enter__(self) -> "SandboxHandle":
         return self
@@ -287,6 +359,7 @@ def create_sandbox(
     image: str = SANDBOX_IMAGE,
     sandbox_id: Optional[str] = None,
     extra_mounts: Optional[list[dict]] = None,
+    allow_network: bool = False,
 ) -> SandboxHandle:
     """
     Spin up a new Docker container and return a SandboxHandle.
@@ -297,40 +370,95 @@ def create_sandbox(
 
     Parameters
     ----------
-    image         : Docker image to use (default: SANDBOX_IMAGE from config)
-    sandbox_id    : optional identifier; a UUID hex is generated if not provided
-    extra_mounts  : list of Docker volume mount dicts to pass to run()
+    image          : Docker image to use (default: SANDBOX_IMAGE from config)
+    sandbox_id     : optional identifier; a UUID hex is generated if not provided
+    extra_mounts   : list of Docker volume mount dicts to pass to run()
+    allow_network  : if True, the container gets outbound internet access.
+                     Use only for skills that must reach external URLs (e.g.
+                     download-file). Defaults to False (network_mode="none").
     """
     sandbox_id = sandbox_id or uuid.uuid4().hex
     client = _get_docker_client()
 
     volumes = extra_mounts or []
 
+    # Acquire the process-global semaphore before creating the container.
+    # This blocks if MAX_CONCURRENT_SANDBOXES containers are already running,
+    # preventing unbounded Docker resource consumption under parallel skill_create
+    # calls.  The slot is released in SandboxHandle.close() via _release_semaphore().
+    _SANDBOX_SEMAPHORE.acquire()
+
+    # Always start with bridge networking so that pip install can reach PyPI.
+    # Network isolation for test execution is applied AFTER pip install by
+    # disconnecting the container from the bridge network (see below).
+    startup_cmd = (
+        f"/bin/sh -c 'mkdir -p {SANDBOX_INPUT_DIR} {SANDBOX_OUTPUT_DIR} && sleep infinity'"
+    )
+
     try:
         container: Container = client.containers.run(
             image=image,
-            command="sleep infinity",
+            command=startup_cmd,
             detach=True,
             remove=False,  # we remove explicitly in close()
             name=f"autoskill-{sandbox_id[:12]}",
             volumes=volumes,
-            # Security: drop capabilities, no network unless explicitly needed
+            # Security: drop capabilities; network handled below
             cap_drop=["ALL"],
-            network_mode="none",
+            network_mode="bridge",
             mem_limit="512m",
             cpu_period=100_000,
             cpu_quota=50_000,   # 50% of one CPU
         )
     except DockerException as exc:
+        _SANDBOX_SEMAPHORE.release()
         raise RuntimeError(f"Failed to create sandbox container: {exc}") from exc
 
-    # Ensure output directory exists inside the container
     handle = SandboxHandle(
         sandbox_id=sandbox_id,
         container=container,
         image=image,
+        _holds_semaphore=True,
     )
-    handle.run(f"mkdir -p {SANDBOX_INPUT_DIR} {SANDBOX_OUTPUT_DIR}")
+
+    try:
+        # Belt-and-suspenders: ensure dirs exist
+        handle.run(f"mkdir -p {SANDBOX_INPUT_DIR} {SANDBOX_OUTPUT_DIR}", workdir="/tmp")
+
+        # Pre-install pytest and requests while network is available.
+        pip_result = handle.run(
+            "pip install --quiet pytest requests", workdir="/tmp", timeout=120
+        )
+        if pip_result.exit_code != 0:
+            logger.warning(
+                "pip install failed in sandbox %s (exit=%d): %s",
+                sandbox_id[:8],
+                pip_result.exit_code,
+                (pip_result.stdout + pip_result.stderr)[:300],
+            )
+
+        # Isolate from the network for test execution unless the skill explicitly
+        # needs outbound access.  Disconnecting AFTER pip install means packages
+        # are available but test code cannot reach the internet.
+        if not allow_network:
+            try:
+                client.networks.get("bridge").disconnect(container)
+                logger.debug(
+                    "Disconnected sandbox %s from bridge network.", sandbox_id[:8]
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not disconnect sandbox %s from network: %s — "
+                    "continuing with network enabled.",
+                    sandbox_id[:8],
+                    exc,
+                )
+    except Exception:
+        # If any setup step raises unexpectedly, guarantee the container is
+        # cleaned up (which also releases the semaphore slot via close()).
+        handle.close()
+        raise
+
     logger.info("Created sandbox %s (image=%s)", sandbox_id[:8], image)
     return handle
 

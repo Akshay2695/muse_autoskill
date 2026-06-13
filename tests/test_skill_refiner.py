@@ -269,3 +269,62 @@ def test_refinement_result_str_success():
 def test_refinement_result_str_failure():
     r = RefinementResult(skill_name="y", refined=False, attempts=3, error="timeout")
     assert "FAILED" in str(r)
+
+
+# ---------------------------------------------------------------------------
+# C5 regression: _sync_back must not overwrite dotfiles managed by SkillBank
+# ---------------------------------------------------------------------------
+
+def test_sync_back_preserves_memory_md(tmp_path: Path):
+    """_sync_back must not overwrite .memory.md with the work-copy snapshot."""
+    from skills.skill_refiner import SkillRefiner
+
+    src = tmp_path / "work"
+    dst = tmp_path / "live"
+    src.mkdir()
+    dst.mkdir()
+
+    # Seed both directories with a main.py and a .memory.md snapshot in src
+    (src / "SKILL.md").write_text("---\nname: x\ndescription: x.\n---\n# x")
+    (src / ".memory.md").write_text("- old note from snapshot")
+
+    # The live directory has a newer memory note added AFTER the refinement started
+    (dst / "SKILL.md").write_text("---\nname: x\ndescription: x.\n---\n# x original")
+    (dst / ".memory.md").write_text("- new note added during refinement")
+
+    SkillRefiner._sync_back(src, dst)
+
+    # The live .memory.md must NOT have been replaced by the snapshot
+    live_memory = (dst / ".memory.md").read_text()
+    assert "new note added during refinement" in live_memory, (
+        "_sync_back overwrote .memory.md with the work-copy snapshot."
+    )
+    assert "old note from snapshot" not in live_memory
+
+    # The non-dot file (SKILL.md) must have been updated
+    assert "x original" not in (dst / "SKILL.md").read_text()
+
+
+def test_sync_back_preserves_meta_json(tmp_path: Path):
+    """_sync_back must not overwrite .meta.json with the work-copy snapshot."""
+    from skills.skill_refiner import SkillRefiner
+    import json
+
+    src = tmp_path / "work"
+    dst = tmp_path / "live"
+    src.mkdir()
+    dst.mkdir()
+
+    (src / "SKILL.md").write_text("---\nname: x\ndescription: x.\n---\n# x")
+    (src / ".meta.json").write_text(json.dumps({"usage_count": 0, "failure_count": 3}))
+
+    # Live meta has higher usage count (updated since refinement started)
+    (dst / "SKILL.md").write_text("---\nname: x\ndescription: x.\n---\n# x old")
+    (dst / ".meta.json").write_text(json.dumps({"usage_count": 5, "failure_count": 3}))
+
+    SkillRefiner._sync_back(src, dst)
+
+    live_meta = json.loads((dst / ".meta.json").read_text())
+    assert live_meta["usage_count"] == 5, (
+        "_sync_back overwrote .meta.json with the work-copy snapshot."
+    )

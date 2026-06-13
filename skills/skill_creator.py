@@ -17,6 +17,7 @@ bring its full reasoning to bear.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import shutil
@@ -31,9 +32,10 @@ import openai
 from config import (
     MAX_TOKENS,
     MODEL_TIMEOUT_SECONDS,
-    OPENAI_API_KEY,
     OPENAI_MODEL,
     SKILL_BANK_DIR,
+    build_openai_client,
+    resolve_model,
 )
 from skills.skill_bank import SkillBank
 from skills.skill_evaluator import EvaluationResult, SkillEvaluator
@@ -45,7 +47,83 @@ from skills.skill_schema import (
 
 logger = logging.getLogger(__name__)
 
-MAX_CREATE_RETRIES = 3
+MAX_CREATE_RETRIES = 5
+
+# Network-touching modules that must be mocked in skill tests.
+_NETWORK_MODULES = frozenset({"requests", "httpx", "urllib", "socket", "aiohttp", "urllib3"})
+
+
+def validate_test_network_isolation(source: str) -> list[str]:
+    """AST-parse *source* and return a list of violation descriptions.
+
+    A violation is any import of a known network module (``requests``,
+    ``httpx``, ``urllib``, ``socket``, ``aiohttp``, ``urllib3``) that does
+    **not** appear exclusively inside a ``unittest.mock.patch`` decorator or
+    a ``with patch(...)`` context manager.
+
+    The check is intentionally conservative: it only flags top-level and
+    function-body imports that are not guarded by any ``patch`` usage in the
+    same scope.  False negatives (missed violations) are acceptable; we never
+    want to block a correctly-written test.
+
+    Returns an empty list when the source cannot be parsed (syntax error) —
+    the evaluator will surface the parse error through the normal pytest run.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    # Collect all names that appear as arguments to patch() calls anywhere in
+    # the file — if a module name appears here we consider it "mocked".
+    patched_targets: set[str] = set()
+    for node in ast.walk(tree):
+        # Match: patch("requests.get"), patch.object(requests, ...), @patch(...)
+        if isinstance(node, ast.Call):
+            func = node.func
+            # Direct call: patch("some.module.attr") or patch.object(...)
+            is_patch = (
+                (isinstance(func, ast.Name) and func.id == "patch")
+                or (isinstance(func, ast.Attribute) and func.attr in ("patch", "object"))
+            )
+            if is_patch and node.args:
+                first_arg = node.args[0]
+                if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                    patched_targets.add(first_arg.value.split(".")[0])
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in _NETWORK_MODULES and top not in patched_targets:
+                    violations.append(
+                        f"line {node.lineno}: `import {alias.name}` — "
+                        f"network module imported without a patch() guard"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            module = (node.module or "").split(".")[0]
+            if module in _NETWORK_MODULES and module not in patched_targets:
+                violations.append(
+                    f"line {node.lineno}: `from {node.module} import ...` — "
+                    f"network module imported without a patch() guard"
+                )
+
+    return violations
+
+
+def _warn_network_violations(source: str, path: Path, skill_name: str) -> None:
+    """Log a warning for each network-isolation violation found in *source*."""
+    violations = validate_test_network_isolation(source)
+    if violations:
+        logger.warning(
+            "Skill '%s' test file %s has %d network-isolation violation(s) — "
+            "these imports must be mocked or tests will fail in the sandbox:\n  %s",
+            skill_name,
+            path.name,
+            len(violations),
+            "\n  ".join(violations),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +220,7 @@ Skill description : {description}
 Inputs            : {inputs}
 Outputs           : {outputs}
 Script path       : scripts/main.py (relative to skill root)
+Needs network     : {needs_network}
 
 Write a pytest test file `tests/test_skill.py` that:
 1. Imports or invokes `scripts/main.py` to exercise the skill.
@@ -150,6 +229,18 @@ Write a pytest test file `tests/test_skill.py` that:
    standard for this type of skill (e.g. pandas for data tasks).
 4. Each test must include at least one `assert` statement.
 5. Tests must be runnable with `python -m pytest tests/ -v` from the skill root.
+
+CRITICAL — if needs_network is True OR the skill calls any external HTTP/API/service:
+  - NEVER make real network calls in tests. The sandbox may have no internet.
+  - Mock ALL external calls at the boundary using `unittest.mock.patch` or
+    `unittest.mock.MagicMock`. For example:
+      from unittest.mock import patch, MagicMock
+      with patch('scripts.main.requests.get') as mock_get:
+          mock_get.return_value.status_code = 200
+          mock_get.return_value.text = 'fake response'
+          result = main.run(...)
+  - Test the LOGIC of the script (parsing, error handling, output format),
+    not whether the external service is reachable.
 
 Output ONLY the raw Python source code. No commentary, no markdown fences.
 """
@@ -169,6 +260,9 @@ Current scripts/main.py:
 
 Current tests/test_skill.py:
 {test_content}
+
+Fix the SCRIPT to make the tests pass. Do NOT weaken or remove test assertions.
+Only update the tests if they contain a genuine bug (e.g. wrong import path).
 
 Return a JSON object with exactly these keys (include only the files that need changes):
 {{
@@ -205,12 +299,13 @@ class SkillCreator:
         *,
         model: Optional[str] = None,
         staging_dir: Optional[Path] = None,
+        client: Optional[openai.OpenAI] = None,
     ):
         self.skill_bank = skill_bank
         self.evaluator = evaluator
-        self.model = model or OPENAI_MODEL
+        self.model = resolve_model(model or OPENAI_MODEL)
         self.staging_dir = staging_dir
-        self._client: Optional[openai.OpenAI] = None
+        self._client: Optional[openai.OpenAI] = client
 
     # ------------------------------------------------------------------
     # Public API (called by the agent's skill_create tool handler)
@@ -225,6 +320,7 @@ class SkillCreator:
         inputs: Optional[list[str]] = None,
         outputs: Optional[list[str]] = None,
         needs_code: bool = False,
+        needs_network: bool = False,
         workflow: str = "",
     ) -> SkillCreationResult:
         """
@@ -235,7 +331,7 @@ class SkillCreator:
         inputs = inputs or []
         outputs = outputs or []
 
-        logger.info("Creating skill '%s' (needs_code=%s)", name, needs_code)
+        logger.info("Creating skill '%s' (needs_code=%s, needs_network=%s)", name, needs_code, needs_network)
 
         # Use a temporary staging directory for this skill
         tmp_root = self.staging_dir or Path(tempfile.mkdtemp(prefix="autoskill_"))
@@ -249,6 +345,7 @@ class SkillCreator:
                 inputs=inputs,
                 outputs=outputs,
                 needs_code=needs_code,
+                needs_network=needs_network,
                 workflow=workflow,
                 skill_dir=skill_dir,
             )
@@ -269,6 +366,7 @@ class SkillCreator:
         inputs: list[str],
         outputs: list[str],
         needs_code: bool,
+        needs_network: bool,
         workflow: str,
         skill_dir: Path,
     ) -> SkillCreationResult:
@@ -279,6 +377,7 @@ class SkillCreator:
             inputs=inputs,
             outputs=outputs,
             needs_code=needs_code,
+            needs_network=needs_network,
             workflow=workflow,
         )
         last_eval: Optional[EvaluationResult] = None
@@ -298,40 +397,47 @@ class SkillCreator:
                     self._patch(skill_dir, spec, last_eval.error_trace)
             except Exception as exc:
                 logger.error("Generation failed on attempt %d: %s", attempt, exc)
-                # Soft failure — log and continue to next attempt with a
-                # fresh scaffold rather than aborting the whole loop.
-                if skill_dir.exists():
-                    shutil.rmtree(skill_dir)
-                try:
-                    self._scaffold(skill_dir, spec)
-                except Exception as inner_exc:
-                    logger.error("Re-scaffold also failed: %s", inner_exc)
-                    return SkillCreationResult(
-                        success=False,
-                        skill_name=name,
-                        error=f"Scaffolding error: {inner_exc}",
-                        attempts=attempt,
+                if attempt == 1:
+                    # Scaffold failure on the very first attempt — wipe and retry once.
+                    if skill_dir.exists():
+                        shutil.rmtree(skill_dir)
+                    try:
+                        self._scaffold(skill_dir, spec)
+                    except Exception as inner_exc:
+                        logger.error("Re-scaffold also failed: %s", inner_exc)
+                        return SkillCreationResult(
+                            success=False,
+                            skill_name=name,
+                            error=f"Scaffolding error: {inner_exc}",
+                            attempts=attempt,
+                        )
+                else:
+                    # Patch generation failed — preserve the existing staging files
+                    # (resources/, requirements.txt, etc.) rather than wiping.
+                    # We fall through to evaluation so we can still try the current files.
+                    logger.warning(
+                        "Patch generation failed on attempt %d for '%s'; "
+                        "evaluating existing files as-is.",
+                        attempt,
+                        name,
                     )
 
             # Evaluate (skip registration here; we register only after loop)
             last_eval = self.evaluator.evaluate(
                 skill_dir,
                 register_on_pass=False,
+                allow_network=needs_network,
             )
 
             if last_eval.passed:
-                # Register now
-                final_eval = self.evaluator.evaluate(
-                    skill_dir,
-                    register_on_pass=True,
-                    overwrite=True,
-                )
+                # Register now without re-running tests (already passed above)
+                self.skill_bank.register_from_dir(skill_dir, overwrite=True)
                 registered_pkg = self.skill_bank.get(name)
                 return SkillCreationResult(
                     success=True,
                     skill_name=name,
                     skill_path=registered_pkg.path if registered_pkg else skill_dir,
-                    evaluation=final_eval,
+                    evaluation=last_eval,
                     attempts=attempt,
                 )
 
@@ -408,11 +514,13 @@ class SkillCreator:
                     description=spec["description"],
                     inputs=", ".join(spec["inputs"]) or "none",
                     outputs=", ".join(spec["outputs"]) or "none",
+                    needs_network=spec["needs_network"],
                 )
             )
             (skill_dir / "tests" / "test_skill.py").write_text(
                 test_content, encoding="utf-8"
             )
+            _warn_network_violations(test_content, skill_dir / "tests" / "test_skill.py", name)
 
     # ------------------------------------------------------------------
     # Patching (retry attempts)
@@ -432,7 +540,7 @@ class SkillCreator:
         patch_json = self._llm_generate(
             _PATCH_PROMPT.format(
                 name=name,
-                error_trace=error_trace[:2000],
+                error_trace=error_trace[:4000],
                 skill_md=skill_md[:1000],
                 script_content=script_content[:2000],
                 test_content=test_content[:2000],
@@ -456,6 +564,7 @@ class SkillCreator:
             script_path.write_text(patch["script"], encoding="utf-8")
         if patch.get("tests") and test_path.parent.exists():
             test_path.write_text(patch["tests"], encoding="utf-8")
+            _warn_network_violations(patch["tests"], test_path, spec["name"])
 
     # ------------------------------------------------------------------
     # LLM call
@@ -473,8 +582,9 @@ class SkillCreator:
 
     def _get_client(self) -> openai.OpenAI:
         if self._client is None:
-            self._client = openai.OpenAI(
-                api_key=OPENAI_API_KEY or None,
-                timeout=MODEL_TIMEOUT_SECONDS,
-            )
+            self._client = build_openai_client(timeout=MODEL_TIMEOUT_SECONDS)
         return self._client
+
+    def set_client(self, client: openai.OpenAI) -> None:
+        """Replace the LLM client (e.g. to share the agent's client)."""
+        self._client = client
